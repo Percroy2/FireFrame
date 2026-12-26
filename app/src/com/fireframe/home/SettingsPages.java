@@ -96,6 +96,7 @@ final class SettingsPages {
     };
     static final Setting[] STREMIO_SETTINGS = {
         new Setting("stremio", "Stremio", "off", OFF_ON, OFF_ON_SHOWN),
+        new Setting("stremio_authkey", "Stremio auth key", "", null, null), // the key from the Stremio account; OK opens text entry
         new Setting("stremio_trending", "Trending shelf", "off", OFF_ON, OFF_ON_SHOWN),
         new Setting("stremio_episodes", "New episode alerts", "off", OFF_ON, OFF_ON_SHOWN),
     };
@@ -130,6 +131,9 @@ final class SettingsPages {
         if ("welcome_open".equals(st.key)) return "›";
         if ("update_now".equals(st.key)) return checkStatus != null ? checkStatus : currentVersion();
         if ("update_install".equals(st.key)) return installStatus != null ? installStatus : Updater.available(s.ctx);
+        if ("stremio_authkey".equals(st.key)) {
+            return s.prefs.getString(st.key, "").isEmpty() ? L.t("Not set") : L.t("Set"); // never show the key itself
+        }
         if (st.values == null) {
             String c = s.prefs.getString(st.key, st.def);
             return c.isEmpty() ? L.t("Not set") : c;
@@ -164,7 +168,7 @@ final class SettingsPages {
         if (st.key.equals("lang")) { L.lang = next; s.buildDock(); } // folder names and labels come out in the new language
         if (st.key.equals("slide")) s.prefs.edit().putLong("slide_at", System.currentTimeMillis()).apply();
         if (st.key.equals("weather") || st.key.equals("temp")) s.prefs.edit().putLong("weather_at", 0).apply(); // fetch again now
-        if (st.key.equals("stremio") || st.key.equals("stremio_trending") || st.key.equals("stremio_episodes")) {
+        if (st.key.equals("stremio") || st.key.equals("stremio_authkey") || st.key.equals("stremio_trending") || st.key.equals("stremio_episodes")) {
             s.stremioAt = 0; // fetch the shelves again now
             s.buildShelves();
         }
@@ -246,6 +250,8 @@ final class SettingsPages {
                         installStatus = L.t("Couldn't download");
                         settingsRefresh.run();
                     });
+                } else if ("stremio_authkey".equals(st.key)) {
+                    openAuthKeyEntry(v);
                 } else if (st.values == null) {
                     openCityEntry(v);
                 } else {
@@ -313,6 +319,16 @@ final class SettingsPages {
                 if (name == null) status.setText(L.t("Couldn't find that city. Check the Wi-Fi and the spelling."));
                 else close.run();
             });
+        });
+    }
+
+    // Saves the Stremio auth key as typed; "" clears it. The shelves are fetched again with the new key.
+    void openAuthKeyEntry(View returnFocus) {
+        openTextEntry(returnFocus, L.t("Stremio auth key"), s.prefs.getString("stremio_authkey", ""), (text, status, close) -> {
+            s.prefs.edit().putString("stremio_authkey", text).apply();
+            s.stremioAt = 0;
+            s.buildShelves();
+            close.run();
         });
     }
 

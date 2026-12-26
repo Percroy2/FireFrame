@@ -348,7 +348,7 @@ public class HomeScreen extends FrameLayout {
             for (String kv : set.split(",")) {
                 String[] p = kv.split("=", 2);
                 SettingsPages.Setting st = SettingsPages.find(p[0]);
-                if (p.length == 2 && st != null && st.values != null && Arrays.asList(st.values).contains(p[1])) settings.set(st, p[1]);
+                if (p.length == 2 && st != null && (st.values == null || Arrays.asList(st.values).contains(p[1]))) settings.set(st, p[1]);
             }
         }
         if (slide != null && Arrays.asList(SettingsPages.SLIDE_VALUES).contains(slide)) {
@@ -1405,7 +1405,7 @@ public class HomeScreen extends FrameLayout {
         stremioAt = now;
         final boolean cont = stremioOn(), trend = stremioTrending();
         posterWorker.execute(() -> {
-            List<StremioLibrary.LibItem> library = cont ? StremioLibrary.fetchContinueWatching(ctx, 11470) : null;
+            List<StremioLibrary.LibItem> library = cont ? StremioLibrary.fetchContinueWatching(ctx) : null;
             if (library != null) {
                 final List<StremioLibrary.LibItem> items = library;
                 post(() -> fillRow(contRow, items, true));
