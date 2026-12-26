@@ -190,6 +190,11 @@ final class L {
             {"Snow", "Schnee"},
             {"Showers", "Schauer"},
             {"Thunderstorm", "Gewitter"},
+            {"Continue watching", "Weiter schauen"},
+            {"Trending", "Im Trend"},
+            {"New episode of %s is out", "Eine neue Folge von %s ist da"},
+            {"Trending shelf", "Trend-Regal"},
+            {"New episode alerts", "Benachrichtigungen für neue Folgen"},
         };
         for (String[] e : m) DE.put(e[0], e[1]);
     }
@@ -367,6 +372,11 @@ final class L {
             {"Snow", "Neige"},
             {"Showers", "Averses"},
             {"Thunderstorm", "Orage"},
+            {"Continue watching", "Continuer à regarder"},
+            {"Trending", "Tendances"},
+            {"New episode of %s is out", "Un nouvel épisode de %s est sorti"},
+            {"Trending shelf", "Étagère tendances"},
+            {"New episode alerts", "Alertes nouveaux épisodes"},
         };
         for (String[] e : m) FR.put(e[0], e[1]);
     }

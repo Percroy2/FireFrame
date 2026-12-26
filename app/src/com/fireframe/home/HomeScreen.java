@@ -57,6 +57,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 // The whole home screen as one view. MainActivity shows it as an app; HomeService shows the same view
 // as an overlay the instant Amazon's home screen opens, because Fire OS holds app launches back for
@@ -134,6 +136,15 @@ public class HomeScreen extends FrameLayout {
     final List<View> wiggling = new ArrayList<>();
     TextView moveHint;
 
+    // The Stremio shelves above the dock: "Continue watching" from Stremio's local library, "Trending" from
+    // Cinemeta. Posters are downloaded on posterWorker and kept in posterCache.
+    HorizontalScrollView contScroll, trendScroll;
+    LinearLayout contRow, trendRow;
+    TextView contTitle, trendTitle;
+    final Map<String, Bitmap> posterCache = new HashMap<>();
+    final ExecutorService posterWorker = Executors.newSingleThreadExecutor();
+    long stremioAt; // when the shelves were last filled; at most every 5 minutes
+
     // TextClock stops ticking in an overlay window, so the time is kept here: updated on the minute.
     // The same minute tick also keeps the date and weather, and moves the slideshow on.
     final Runnable tick = new Runnable() {
@@ -146,6 +157,7 @@ public class HomeScreen extends FrameLayout {
             wall.fetchDaily();
             look.updateDateLine();
             Weather.refresh(prefs, look::updateDateLine);
+            refreshStremio();
             removeCallbacks(this);
             postDelayed(this, 60000 - System.currentTimeMillis() % 60000);
         }
@@ -284,6 +296,8 @@ public class HomeScreen extends FrameLayout {
         base.addView(glass, at(100, 910 - (tileH() + 30), 1720, tileH() + 30));
         arrowLeft = dockArrow("‹");
         arrowRight = dockArrow("›");
+
+        buildShelves(); // the Stremio shelves above the dock, empty until their settings are turned on
 
         wall.showWallpaper(wall.wallpaperKey());
         buildDock();
@@ -1327,6 +1341,199 @@ public class HomeScreen extends FrameLayout {
 
     ViewGroup top() {
         return layers.isEmpty() ? base : layers.get(layers.size() - 1);
+    }
+
+    // ---- Stremio shelves ----
+
+    boolean stremioOn() { return "on".equals(prefs.getString("stremio", "off")); }
+    boolean stremioTrending() { return "on".equals(prefs.getString("stremio_trending", "off")); }
+    boolean stremioAlerts() { return "on".equals(prefs.getString("stremio_episodes", "off")); }
+
+    // Two shelves above the dock: "Continue watching" (Stremio's local library) on the left, "Trending"
+    // (Cinemeta) on the right. With only one of them on, it spans the whole width. The dock's top edge is
+    // at 910 - (tileH() + 30), so the shelves end at y 674, above it in both dock sizes.
+    void buildShelves() {
+        if (contScroll == null) {
+            contTitle = new TextView(ctx);
+            style(contTitle, 26, semibold);
+            contTitle.setShadowLayer(px(8), 0, px(1), 0x80000000);
+            contTitle.setVisibility(View.GONE);
+            base.addView(contTitle, at(100, 420, -2, -2));
+
+            contScroll = new HorizontalScrollView(ctx);
+            contScroll.setHorizontalScrollBarEnabled(false);
+            contScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+            contScroll.setClipChildren(false); // focused tiles grow a little past the row
+            contRow = new LinearLayout(ctx);
+            contScroll.addView(contRow, new FrameLayout.LayoutParams(-2, -1));
+            contScroll.setVisibility(View.GONE);
+            base.addView(contScroll, at(100, 464, 850, 210));
+
+            trendTitle = new TextView(ctx);
+            style(trendTitle, 26, semibold);
+            trendTitle.setShadowLayer(px(8), 0, px(1), 0x80000000);
+            trendTitle.setVisibility(View.GONE);
+            base.addView(trendTitle, at(970, 420, -2, -2));
+
+            trendScroll = new HorizontalScrollView(ctx);
+            trendScroll.setHorizontalScrollBarEnabled(false);
+            trendScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+            trendScroll.setClipChildren(false);
+            trendRow = new LinearLayout(ctx);
+            trendScroll.addView(trendRow, new FrameLayout.LayoutParams(-2, -1));
+            trendScroll.setVisibility(View.GONE);
+            base.addView(trendScroll, at(970, 464, 850, 210));
+        }
+        boolean cont = stremioOn(), trend = stremioTrending();
+        int w = cont && trend ? 850 : 1720; // side by side, or one shelf alone
+        contTitle.setText(L.t("Continue watching"));
+        trendTitle.setText(L.t("Trending"));
+        contTitle.setVisibility(cont ? View.VISIBLE : View.GONE);
+        contScroll.setVisibility(cont ? View.VISIBLE : View.GONE);
+        contScroll.setLayoutParams(at(100, 464, w, 210));
+        trendTitle.setVisibility(trend ? View.VISIBLE : View.GONE);
+        trendScroll.setVisibility(trend ? View.VISIBLE : View.GONE);
+        trendTitle.setLayoutParams(at(cont ? 970 : 100, 420, -2, -2));
+        trendScroll.setLayoutParams(at(cont ? 970 : 100, 464, w, 210));
+    }
+
+    // Fills the shelves from Stremio and Cinemeta, on posterWorker. At most every 5 minutes.
+    void refreshStremio() {
+        if (!stremioOn() && !stremioTrending()) return;
+        long now = System.currentTimeMillis();
+        if (now - stremioAt < 5 * 60 * 1000L) return;
+        stremioAt = now;
+        final boolean cont = stremioOn(), trend = stremioTrending();
+        posterWorker.execute(() -> {
+            List<StremioLibrary.LibItem> library = cont ? StremioLibrary.fetchContinueWatching(ctx, 11470) : null;
+            if (library != null) {
+                final List<StremioLibrary.LibItem> items = library;
+                post(() -> fillRow(contRow, items, true));
+            }
+            if (trend) {
+                final List<StremioDiscovery.TrendItem> items = StremioDiscovery.fetchTrending(ctx);
+                post(() -> fillRow(trendRow, items, false));
+            }
+            if (stremioAlerts() && library != null) checkNewEpisodes(library);
+        });
+    }
+
+    void fillRow(LinearLayout row, List<? extends Object> items, boolean watching) {
+        row.removeAllViews();
+        for (Object o : items) {
+            String name, poster, id;
+            int progress = 0;
+            boolean series = false;
+            if (o instanceof StremioLibrary.LibItem) {
+                StremioLibrary.LibItem it = (StremioLibrary.LibItem) o;
+                name = it.name; poster = it.poster; id = it.id; progress = it.progressPercent; series = it.isSeries;
+            } else {
+                StremioDiscovery.TrendItem it = (StremioDiscovery.TrendItem) o;
+                name = it.name; poster = it.poster; id = it.id; series = "series".equals(it.type);
+            }
+            final String itemId = id;
+            row.addView(posterTile(name, poster, watching ? progress : 0, () -> openStremio(itemId)), shelfTileParams());
+        }
+    }
+
+    LinearLayout.LayoutParams shelfTileParams() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(px(140), px(210));
+        lp.setMargins(0, 0, px(16), 0);
+        return lp;
+    }
+
+    // A poster tile: the image fills it, rounded; a thin bar at the bottom shows how much was watched.
+    View posterTile(String name, String posterUrl, int progress, final Runnable open) {
+        FrameLayout t = focusTile(16, 1.06f);
+        ImageView img = new ImageView(ctx);
+        img.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        rounded(img, 16);
+        t.addView(img, new FrameLayout.LayoutParams(-1, -1));
+        loadPoster(img, posterUrl);
+        if (progress > 0) t.addView(new ProgressView(progress), new FrameLayout.LayoutParams(-1, px(8), Gravity.BOTTOM));
+        t.setOnClickListener(v -> open.run());
+        return t;
+    }
+
+    // Downloads a poster on posterWorker and shows it when it arrives. The cache keeps a poster from
+    // being downloaded twice when the shelves are rebuilt.
+    void loadPoster(final ImageView img, final String url) {
+        if (url == null || url.isEmpty()) return;
+        Bitmap cached = posterCache.get(url);
+        if (cached != null) { img.setImageBitmap(cached); return; }
+        img.setTag(url);
+        posterWorker.execute(() -> {
+            Bitmap b = null;
+            java.net.HttpURLConnection conn = null;
+            try {
+                conn = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(5000);
+                if (conn.getResponseCode() == 200) {
+                    try (InputStream in = conn.getInputStream()) { b = BitmapFactory.decodeStream(in); }
+                }
+            } catch (Exception ignored) { }
+            finally { if (conn != null) conn.disconnect(); }
+            if (b != null) {
+                posterCache.put(url, b);
+                final Bitmap got = b;
+                post(() -> { if (url.equals(img.getTag())) img.setImageBitmap(got); });
+            }
+        });
+    }
+
+    // The thin bar under a poster: how much of it has been watched, in Stremio's red.
+    class ProgressView extends View {
+        final int percent;
+        final Paint track = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        ProgressView(int percent) {
+            super(ctx);
+            this.percent = percent;
+            track.setColor(0x66FFFFFF);
+            fill.setColor(0xFFE50914);
+        }
+
+        @Override protected void onDraw(Canvas c) {
+            float w = getWidth(), h = getHeight(), r = h / 2;
+            c.drawRoundRect(0, 0, w, h, r, r, track);
+            c.drawRoundRect(0, 0, Math.max(h, w * percent / 100f), h, r, r, fill);
+        }
+    }
+
+    // Opens Stremio, on the item itself when its id can be deep-linked, otherwise on its main screen.
+    void openStremio(String id) {
+        if (id != null && !id.isEmpty()) {
+            try {
+                Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse("stremio://detail/" + id));
+                i.setPackage("com.stremio.one");
+                if (start(i)) return;
+            } catch (Exception ignored) { }
+        }
+        Intent i = pm.getLaunchIntentForPackage("com.stremio.one");
+        if (i != null) start(i);
+    }
+
+    // Checks the first series of the library for new episodes, at most every 6 hours. The number of
+    // episodes known for each series is kept in the settings, so only what is new is announced.
+    void checkNewEpisodes(List<StremioLibrary.LibItem> items) {
+        long now = System.currentTimeMillis();
+        if (now - prefs.getLong("stremio_eps_at", 0) < 6 * 60 * 60 * 1000L) return;
+        prefs.edit().putLong("stremio_eps_at", now).apply();
+        int checked = 0;
+        for (StremioLibrary.LibItem it : items) {
+            if (!it.isSeries || checked >= 3) break;
+            checked++;
+            int known = prefs.getInt("stremio_eps_" + it.id, 0);
+            int count = StremioDiscovery.countNewEpisodes(ctx, it.id, known);
+            if (count <= 0) continue;
+            if (known > 0 && count > known) {
+                final String name = it.name;
+                post(() -> showCaption(String.format(L.t("New episode of %s is out"), name)));
+            }
+            prefs.edit().putInt("stremio_eps_" + it.id, count).apply();
+        }
     }
 
     // ---- Helpers ----

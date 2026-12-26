@@ -94,6 +94,11 @@ final class SettingsPages {
         new Setting("recent", "Recently used apps", "on", new String[] {"on", "off"}, OFF_ON_SHOWN_REV),
         new Setting("hidden_apps_open", "Hidden apps", "", null, null), // not a value: OK opens the list (openSettingsPage)
     };
+    static final Setting[] STREMIO_SETTINGS = {
+        new Setting("stremio", "Stremio", "off", OFF_ON, OFF_ON_SHOWN),
+        new Setting("stremio_trending", "Trending shelf", "off", OFF_ON, OFF_ON_SHOWN),
+        new Setting("stremio_episodes", "New episode alerts", "off", OFF_ON, OFF_ON_SHOWN),
+    };
     static final Setting[] UPDATE_SETTINGS = {
         new Setting("update_now", "Check for updates", "", null, null), // not a value: OK checks now, the row shows the result
         new Setting("update_check", "Automatic update check", "daily", new String[] {"daily", "off"}, OFF_ON_SHOWN_REV),
@@ -108,6 +113,7 @@ final class SettingsPages {
         new Setting("Background", BACKGROUND_SETTINGS),
         new Setting("Night mode", NIGHT_SETTINGS),
         new Setting("Dock and apps", DOCK_SETTINGS),
+        new Setting("Stremio", STREMIO_SETTINGS),
         new Setting("amazon_block", "Block Amazon home screen", "on", new String[] {"on", "off"}, OFF_ON_SHOWN_REV),
         new Setting("Updates", UPDATE_SETTINGS),
         new Setting("hud", "Quick menu (Beta)", QuickMenu.HUD_DEFAULT, new String[] {"on", "off"}, OFF_ON_SHOWN_REV),
@@ -158,6 +164,10 @@ final class SettingsPages {
         if (st.key.equals("lang")) { L.lang = next; s.buildDock(); } // folder names and labels come out in the new language
         if (st.key.equals("slide")) s.prefs.edit().putLong("slide_at", System.currentTimeMillis()).apply();
         if (st.key.equals("weather") || st.key.equals("temp")) s.prefs.edit().putLong("weather_at", 0).apply(); // fetch again now
+        if (st.key.equals("stremio") || st.key.equals("stremio_trending") || st.key.equals("stremio_episodes")) {
+            s.stremioAt = 0; // fetch the shelves again now
+            s.buildShelves();
+        }
         s.look.applyGlass();
         if (st.key.equals("dock_size") || st.key.equals("dock_fit") || st.key.equals("dock_align") || st.key.equals("labels") || st.key.equals("dock_style") || st.key.equals("icons")) s.buildDock();
         if (st.key.equals("clock_size")) s.look.applyClockSize();
