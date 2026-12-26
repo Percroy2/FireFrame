@@ -141,7 +141,15 @@ public class HomeScreen extends FrameLayout {
     HorizontalScrollView contScroll, trendScroll;
     LinearLayout contRow, trendRow;
     TextView contTitle, trendTitle;
-    final Map<String, Bitmap> posterCache = new HashMap<>();
+    // Cache borne (LRU) : le tas du Fire TV est petit et chaque affiche pese quelques centaines
+    // d'octets. Sans limite, il grossirait a chaque reconstruction des etageres (toutes les
+    // 5 minutes) jusqu'a etouffer la machine. Synchronise : lu par l'UI, ecrit par posterWorker.
+    final Map<String, Bitmap> posterCache = Collections.synchronizedMap(
+            new LinkedHashMap<String, Bitmap>(16, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<String, Bitmap> eldest) {
+                    return size() > 24;
+                }
+            });
     final ExecutorService posterWorker = Executors.newSingleThreadExecutor();
     long stremioAt; // when the shelves were last filled; at most every 5 minutes
 
@@ -1457,6 +1465,9 @@ public class HomeScreen extends FrameLayout {
 
     // Downloads a poster on posterWorker and shows it when it arrives. The cache keeps a poster from
     // being downloaded twice when the shelves are rebuilt.
+    // The poster is decoded downscaled (inSampleSize) and in RGB_565: tiles are only px(140) wide,
+    // and full-size ARGB_8888 posters exhaust the small Fire TV heap. An OutOfMemoryError is caught
+    // here so one bad poster can never kill the whole process.
     void loadPoster(final ImageView img, final String url) {
         if (url == null || url.isEmpty()) return;
         Bitmap cached = posterCache.get(url);
@@ -1470,9 +1481,11 @@ public class HomeScreen extends FrameLayout {
                 conn.setConnectTimeout(5000);
                 conn.setReadTimeout(5000);
                 if (conn.getResponseCode() == 200) {
-                    try (InputStream in = conn.getInputStream()) { b = BitmapFactory.decodeStream(in); }
+                    byte[] data;
+                    try (InputStream in = conn.getInputStream()) { data = readAllBytes(in); }
+                    b = decodePosterScaled(data);
                 }
-            } catch (Exception ignored) { }
+            } catch (Exception | OutOfMemoryError ignored) { }
             finally { if (conn != null) conn.disconnect(); }
             if (b != null) {
                 posterCache.put(url, b);
@@ -1480,6 +1493,32 @@ public class HomeScreen extends FrameLayout {
                 post(() -> { if (url.equals(img.getTag())) img.setImageBitmap(got); });
             }
         });
+    }
+
+    // Reads a stream fully; posters are small (a few hundred KB), so buffering them is cheap and
+    // lets the decoder run twice (bounds, then pixels) over the same bytes.
+    static byte[] readAllBytes(InputStream in) throws java.io.IOException {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(16 * 1024);
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        return out.toByteArray();
+    }
+
+    // Decodes a poster at roughly the tile width (px(150), i.e. still sharp when the tile is
+    // focused and scaled by 1.06), in RGB_565 to halve its memory footprint.
+    Bitmap decodePosterScaled(byte[] data) {
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(data, 0, data.length, bounds);
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null; // not an image
+        int req = px(150);
+        int sample = 1;
+        while (bounds.outWidth / (sample * 2) >= req) sample *= 2;
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inSampleSize = sample;
+        opts.inPreferredConfig = Bitmap.Config.RGB_565;
+        return BitmapFactory.decodeByteArray(data, 0, data.length, opts);
     }
 
     // The thin bar under a poster: how much of it has been watched, in Stremio's red.
@@ -1525,8 +1564,11 @@ public class HomeScreen extends FrameLayout {
         for (StremioLibrary.LibItem it : items) {
             if (!it.isSeries || checked >= 3) break;
             checked++;
+            // On interroge Cinemeta avec l'id resolu (IMDB) : l'id tmdb: de la bibliotheque
+            // renvoie 404. La cle de prefs reste basee sur l'id de la bibliotheque (stable).
+            String queryId = (it.cinemetaId != null && !it.cinemetaId.isEmpty()) ? it.cinemetaId : it.id;
             int known = prefs.getInt("stremio_eps_" + it.id, 0);
-            int count = StremioDiscovery.countNewEpisodes(ctx, it.id, known);
+            int count = StremioDiscovery.countNewEpisodes(ctx, queryId, known);
             if (count <= 0) continue;
             if (known > 0 && count > known) {
                 final String name = it.name;

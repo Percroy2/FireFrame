@@ -55,6 +55,15 @@ public class StremioLibrary {
     private static final HashMap<String, Long> runtimeCache = new HashMap<>();
 
     /**
+     * Listes d'ids de videos de series deja demandees a Cinemeta, triees par
+     * saison/episode. La bibliotheque cloud ne contient pas le tableau « videos »
+     * (il vit dans le meta de l'addon), donc on le recuperee ici pour aligner
+     * le bitfield state.watched. Liste vide = inconnu (mise en cache aussi, pour
+     * ne pas re-tenter a chaque rafraichissement).
+     */
+    private static final HashMap<String, List<String>> seriesVideosCache = new HashMap<>();
+
+    /**
      * Représente un média de la bibliothèque avec sa progression.
      */
     public static class LibItem {
@@ -67,6 +76,12 @@ public class StremioLibrary {
         public boolean isSeries;
         /** Derniere modification (ms), pour trier du plus recent au plus ancien. */
         public long mtime;
+        /**
+         * Identifiant resolvable par Cinemeta (IMDB « tt... ») ; egal a {@link #id} pour les
+         * films et pour les séries non resolvables. Sert a interroger Cinemeta (comptage
+         * d'episodes) quand l'id de la bibliotheque est un « tmdb:... » que Cinemeta ignore.
+         */
+        public String cinemetaId;
 
         public LibItem(String id, String name, String poster, int progressPercent, boolean isSeries) {
             this.id = id;
@@ -133,12 +148,19 @@ public class StremioLibrary {
                 String poster = entry.optString("poster", "");
                 boolean isSeries = "series".equalsIgnoreCase(entry.optString("type", ""));
 
+                // Comme stremio-core (is_in_continue_watching) : on ignore les medias
+                // retires de la bibliotheque, sauf s'ils sont temporaires.
+                if (entry.optBoolean("removed", false) && !entry.optBoolean("temp", false)) continue;
+
                 int progress = computeProgress(ctx, entry, isSeries);
 
                 // Filtre : uniquement les medias partiellement visionnes (0 < progress < 100).
                 if (progress > 0 && progress < 100) {
                     LibItem it = new LibItem(id, name, poster, progress, isSeries);
                     it.mtime = entry.optLong("_mtime", 0);
+                    // Pour les séries, on pre-resout l'id Cinemeta (IMDB via l'ancre du bitfield)
+                    // pour que le comptage de nouveaux épisodes fonctionne meme sur un id tmdb:.
+                    it.cinemetaId = isSeries ? cinemetaSeriesId(id, entry.optJSONObject("state")) : id;
                     result.add(it);
                 }
             }
@@ -165,7 +187,11 @@ public class StremioLibrary {
     private static int computeProgress(Context ctx, JSONObject entry, boolean isSeries) {
         JSONObject state = entry.optJSONObject("state");
         if (state == null) state = new JSONObject();
-        if (isSeries) return seriesProgress(entry, state);
+        if (isSeries) {
+            String id = entry.optString("_id", "");
+            if (id.isEmpty()) id = entry.optString("id", "");
+            return seriesProgress(ctx, id, entry, state);
+        }
         return movieProgress(ctx, entry, state);
     }
 
@@ -175,31 +201,27 @@ public class StremioLibrary {
      * Les videos sont ordonnees par saison puis par episode (comme stremio-core),
      * puis le bitfield state.watched est aligne sur cette liste pour compter les
      * episodes marques comme visionnes.
+     *
+     * La bibliotheque cloud (stremio-core) ne contient pas le tableau « videos » :
+     * il est recuperee chez Cinemeta (meta de la serie) et mis en cache.
      */
-    private static int seriesProgress(JSONObject entry, JSONObject state) {
-        JSONArray videos = entry.optJSONArray("videos");
-        if (videos == null || videos.length() == 0) return 0;
-
-        List<String> ids = new ArrayList<>();
-        for (int i = 0; i < videos.length(); i++) {
-            JSONObject v = videos.optJSONObject(i);
-            if (v != null) {
-                String vid = v.optString("id", "");
-                if (!vid.isEmpty()) ids.add(vid);
-            }
-        }
-        if (ids.isEmpty()) return 0;
-        Collections.sort(ids, new Comparator<String>() {
-            @Override public int compare(String a, String b) {
-                int[] pa = videoOrder(a), pb = videoOrder(b);
-                if (pa[0] != pb[0]) return Integer.compare(pa[0], pb[0]);
-                return Integer.compare(pa[1], pb[1]);
-            }
-        });
-
+    private static int seriesProgress(Context ctx, String id, JSONObject entry, JSONObject state) {
         // state.watched : soit une chaine "{ancre}:{longueur}:{base64}" (format actuel),
         // soit un objet {ancre: "{longueur}:{base64}"} (ancien format, l'ancre est la cle).
         Object watched = state.opt("watched");
+
+        // Une serie sans aucun etat de visionnage (bitfield vide et timesWatched nul)
+        // n'est pas « en cours » : on evite la requete Cinemeta — qui repond 404 sur les
+        // ids TMDB non resolvables — et on la laisse hors de l'etagere.
+        boolean hasWatched = (watched instanceof String && !((String) watched).isEmpty())
+                || (watched instanceof JSONObject && ((JSONObject) watched).length() > 0);
+        if (!hasWatched && state.optInt("timesWatched", 0) <= 0) return 0;
+
+        // Ancien format : la bibliotheque embarquait deja le tableau « videos ».
+        List<String> ids = entryVideoIds(entry);
+        if (ids.isEmpty()) ids = seriesVideoIds(ctx, cinemetaSeriesId(id, state));
+        if (ids.isEmpty()) return 0;
+
         int watchedCount = 0;
         if (watched instanceof String) {
             watchedCount = countWatched(null, (String) watched, ids);
@@ -212,8 +234,148 @@ public class StremioLibrary {
                 if (!val.isEmpty()) watchedCount = Math.max(watchedCount, countWatched(key, val, ids));
             }
         }
-        if (watchedCount <= 0) return 0;
+        if (watchedCount <= 0) {
+            // Secours : timesWatched compte les episodes visionnes cote stremio-core.
+            // S'il est > 0 alors que le bitfield ne compte rien, c'est que le
+            // bitfield est illisible ou absent : on l'utilise comme nombre d'episodes.
+            int timesWatched = state.optInt("timesWatched", 0);
+            if (timesWatched <= 0) return 0;
+            watchedCount = Math.min(timesWatched, ids.size());
+        }
         return clampPercent((int) Math.round(watchedCount * 100.0 / ids.size()));
+    }
+
+    /**
+     * Ids de videos embarques dans l'entree de bibliotheque (ancien format),
+     * vides si absents. La bibliotheque cloud stremio-core n'en contient pas.
+     */
+    private static List<String> entryVideoIds(JSONObject entry) {
+        List<String> ids = new ArrayList<>();
+        JSONArray videos = entry.optJSONArray("videos");
+        if (videos == null) return ids;
+        for (int i = 0; i < videos.length(); i++) {
+            JSONObject v = videos.optJSONObject(i);
+            if (v != null) {
+                String vid = v.optString("id", "");
+                if (!vid.isEmpty()) ids.add(vid);
+            }
+        }
+        Collections.sort(ids, new Comparator<String>() {
+            @Override public int compare(String a, String b) {
+                int[] pa = videoOrder(a), pb = videoOrder(b);
+                if (pa[0] != pb[0]) return Integer.compare(pa[0], pb[0]);
+                return Integer.compare(pa[1], pb[1]);
+            }
+        });
+        return ids;
+    }
+
+    /**
+     * Liste des ids de videos d'une serie, triee par saison puis episode.
+     *
+     * Source : le tableau « videos » de l'entree (ancien format) sinon le meta
+     * Cinemeta de la serie. Seules les entrées dont l'id est un vrai numero
+     * d'episode « tt...:S:E » sont conservées (trailers/clips ecartes).
+     * Le resultat (vide compris) est mis en cache par id de serie.
+     */
+    private static List<String> seriesVideoIds(Context ctx, String id) {
+        if (id == null || id.isEmpty()) return new ArrayList<>();
+        List<String> cached = seriesVideosCache.get(id);
+        if (cached != null) return cached;
+
+        List<String> ids = new ArrayList<>();
+        String body = httpGet(CINEMETA + "/meta/series/" + id + ".json");
+        if (body != null) {
+            try {
+                JSONArray videos = new JSONObject(body).optJSONObject("meta").optJSONArray("videos");
+                if (videos != null) {
+                    for (int i = 0; i < videos.length(); i++) {
+                        JSONObject v = videos.optJSONObject(i);
+                        if (v == null) continue;
+                        String vid = v.optString("id", "");
+                        if (isEpisodeId(vid)) ids.add(vid);
+                    }
+                }
+            } catch (Exception ignored) { }
+        }
+        Collections.sort(ids, new Comparator<String>() {
+            @Override public int compare(String a, String b) {
+                int[] pa = videoOrder(a), pb = videoOrder(b);
+                if (pa[0] != pb[0]) return Integer.compare(pa[0], pb[0]);
+                return Integer.compare(pa[1], pb[1]);
+            }
+        });
+        seriesVideosCache.put(id, ids);
+        return ids;
+    }
+
+    /**
+     * Determinе l'id a utiliser pour interroger Cinemeta sur une serie. L'id de la
+     * bibliotheque s'il est IMDB (« tt... »), sinon l'id IMDB extrait de l'ancre du
+     * bitfield state.watched. Beaucoup d'entrees de bibliotheque portent un id TMDB
+     * (« tmdb:... ») que Cinemeta ne resout pas (404), alors que l'ancre du bitfield
+     * (l'id de la derniere video vue, « tt...:S:E ») est bien un id IMDB : son premier
+     * component est l'id IMDB de la serie. Renvoie l'id de la bibliotheque si aucune
+     * ancre IMDB n'est trouvable (la requete Cinemeta echouera alors, serie ecartee).
+     */
+    private static String cinemetaSeriesId(String libraryId, JSONObject state) {
+        if (isImdbId(libraryId)) return libraryId;
+        String fromAnchor = imdbIdFromAnchor(state == null ? null : state.opt("watched"));
+        return fromAnchor != null ? fromAnchor : libraryId;
+    }
+
+    /** true si l'id ressemble a un id IMDB : « tt » suivi uniquement de chiffres. */
+    private static boolean isImdbId(String id) {
+        if (id == null || id.length() <= 2 || !id.startsWith("tt")) return false;
+        for (int i = 2; i < id.length(); i++) {
+            char c = id.charAt(i);
+            if (c < '0' || c > '9') return false;
+        }
+        return true;
+    }
+
+    /**
+     * Extrait l'id IMDB de la serie depuis le bitfield serialise (state.watched).
+     * L'ancre est l'id de la derniere video vue ; on retire les deux derniers
+     * components (anchorLength puis le base64) par la droite, puis le premier
+     * component de l'ancre est l'id IMDB. null si l'ancre n'est pas un id IMDB.
+     */
+    private static String imdbIdFromAnchor(Object watched) {
+        String anchor = null;
+        if (watched instanceof String) {
+            String[] parts = ((String) watched).split(":");
+            if (parts.length > 2) {
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < parts.length - 2; i++) {
+                    if (i > 0) sb.append(':');
+                    sb.append(parts[i]);
+                }
+                anchor = sb.toString();
+            }
+        } else if (watched instanceof JSONObject) {
+            // Ancien format : l'ancre est la cle de l'objet.
+            Iterator<String> keys = ((JSONObject) watched).keys();
+            if (keys.hasNext()) anchor = keys.next();
+        }
+        if (anchor == null) return null;
+        String first = anchor.split(":")[0];
+        return isImdbId(first) ? first : null;
+    }
+
+    /**
+     * true si l'id ressemble a un vrai numero d'episode « tt1234567:2:5 »
+     * (trois components, les deux derniers numeriques).
+     */
+    private static boolean isEpisodeId(String id) {
+        String[] parts = id.split(":");
+        if (parts.length != 3) return false;
+        try {
+            Integer.parseInt(parts[1]);
+            Integer.parseInt(parts[2]);
+            return true;
+        } catch (NumberFormatException ignored) {
+            return false;
+        }
     }
 
     /**

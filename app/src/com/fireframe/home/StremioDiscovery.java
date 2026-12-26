@@ -16,7 +16,7 @@ import java.util.List;
 /**
  * Découverte de contenu via l'API publique de Cinemeta (Stremio).
  *
- * - Récupère les tendances (catalogue "trending").
+ * - Récupère le contenu le plus populaire (catalogues « top » films et séries de Cinemeta).
  * - Compte les épisodes disponibles d'une série pour détecter
  *   les nouveaux épisodes par rapport à un compteur connu.
  *
@@ -26,17 +26,22 @@ import java.util.List;
  */
 public final class StremioDiscovery {
 
-    /** Base de l'API Cinemeta. */
-    private static final String BASE_URL = "https://cinemeta.strem.io";
+    /**
+     * Base de l'API Cinemeta. L'hote « v3 » est obligatoire : l'hote sans « v3 »
+     * (cinemeta.strem.io) repond 200 avec un corps vide, ce qui rend tout JSON illisible.
+     */
+    private static final String BASE_URL = "https://v3-cinemeta.strem.io";
 
     /** URL du manifeste : sert à vérifier que le service est joignable. */
     private static final String MANIFEST_URL = BASE_URL + "/manifest.json";
 
-    /** Endpoint public du catalogue « trending ». */
-    private static final String CATALOG_TRENDING_URL = BASE_URL + "/catalog/trending/extra.json";
-
-    /** Variante de secours de l'URL du catalogue (au cas où l'endpoint principal change). */
-    private static final String CATALOG_TRENDING_FALLBACK_URL = BASE_URL + "/catalog/trending/all/extra.json";
+    /**
+     * Catalogues « top » (contenu le plus populaire) de Cinemeta. Cinemeta n'expose pas
+     * de catalogue « trending » (il repond 500 dessus) ; on fusionne les films et les
+     * séries les plus populaires pour former le carrousel de découverte.
+     */
+    private static final String CATALOG_MOVIE_URL = BASE_URL + "/catalog/movie/top.json";
+    private static final String CATALOG_SERIES_URL = BASE_URL + "/catalog/series/top.json";
 
     /** Timeout de connexion et de lecture : 3 secondes. */
     private static final int TIMEOUT_MS = 3000;
@@ -70,12 +75,12 @@ public final class StremioDiscovery {
     }
 
     /**
-     * Récupère les 10 premières tendances du catalogue Cinemeta.
+     * Récupère les 10 premières tendances (films et séries les plus populaires) de Cinemeta.
      *
      * Étapes :
      * 1. Vérifie la disponibilité de Cinemeta via le manifeste.
-     * 2. Télécharge le catalogue « trending ».
-     * 3. Parse le tableau « metas » et extrait id / name / poster / type.
+     * 2. Télécharge les catalogues « top » films et séries.
+     * 3. Extrait id / name / poster / type de chaque « metas » et entrelace les deux listes.
      *
      * @param ctx contexte Android (non utilisé directement, conservé pour la signature).
      * @return liste de maximum 10 TrendItem, ou liste vide en cas d'erreur.
@@ -88,49 +93,51 @@ public final class StremioDiscovery {
                 return new ArrayList<>(); // Cinemeta injoignable.
             }
 
-            // 2) Téléchargement du catalogue « trending » (avec URL de secours).
-            String catalogJson = httpGet(CATALOG_TRENDING_URL);
-            if (catalogJson == null) {
-                catalogJson = httpGet(CATALOG_TRENDING_FALLBACK_URL);
-            }
-            if (catalogJson == null) {
-                return new ArrayList<>();
-            }
+            // 2) Téléchargement des catalogues « top » films et séries.
+            List<TrendItem> movies = parseCatalog(httpGet(CATALOG_MOVIE_URL));
+            List<TrendItem> series = parseCatalog(httpGet(CATALOG_SERIES_URL));
 
-            // 3) Parsing du tableau « metas ».
-            JSONObject root = new JSONObject(catalogJson);
-            JSONArray metas = root.optJSONArray("metas");
-            if (metas == null) {
-                return new ArrayList<>();
-            }
-
+            // 3) Entrelace films et séries pour un carrousel varié, borné à MAX_TRENDING.
             List<TrendItem> result = new ArrayList<>();
-            for (int i = 0; i < metas.length() && result.size() < MAX_TRENDING; i++) {
-                JSONObject meta = metas.optJSONObject(i);
-                if (meta == null) {
-                    continue;
-                }
-
-                // L'identifiant peut être sous "_id" ou "id".
-                String id = meta.optString("_id", "");
-                if (id.length() == 0) {
-                    id = meta.optString("id", "");
-                }
-                if (id.length() == 0) {
-                    continue; // Entrée sans identifiant : ignorée.
-                }
-
-                String name = meta.optString("name", "");
-                String poster = meta.optString("poster", "");
-                String type = meta.optString("type", "");
-
-                result.add(new TrendItem(id, name, poster, type));
+            int mi = 0, si = 0;
+            while (result.size() < MAX_TRENDING && (mi < movies.size() || si < series.size())) {
+                if (mi < movies.size()) result.add(movies.get(mi++));
+                if (result.size() >= MAX_TRENDING) break;
+                if (si < series.size()) result.add(series.get(si++));
             }
             return result;
         } catch (Exception e) {
             // Réseau, JSON invalide, etc. : on retourne une liste vide.
             return new ArrayList<>();
         }
+    }
+
+    /**
+     * Extrait id / name / poster / type du tableau « metas » d'un catalogue Cinemeta.
+     * Renvoie une liste vide si le corps est absent ou illisible.
+     */
+    private static List<TrendItem> parseCatalog(String json) {
+        List<TrendItem> result = new ArrayList<>();
+        if (json == null) return result;
+        try {
+            JSONObject root = new JSONObject(json);
+            JSONArray metas = root.optJSONArray("metas");
+            if (metas == null) return result;
+            for (int i = 0; i < metas.length(); i++) {
+                JSONObject meta = metas.optJSONObject(i);
+                if (meta == null) continue;
+
+                // L'identifiant peut être sous "_id" ou "id".
+                String id = meta.optString("_id", "");
+                if (id.length() == 0) id = meta.optString("id", "");
+                if (id.length() == 0) continue; // Entrée sans identifiant : ignorée.
+
+                result.add(new TrendItem(id, meta.optString("name", ""), meta.optString("poster", ""), meta.optString("type", "")));
+            }
+        } catch (Exception e) {
+            // JSON invalide : on retourne la liste (vide) accumulée.
+        }
+        return result;
     }
 
     /**
